@@ -1,3 +1,4 @@
+
 import sqlite3
 from pathlib import Path
 
@@ -43,6 +44,71 @@ CREATE TABLE IF NOT EXISTS file_changes (
     FOREIGN KEY (repository_id, commit_sha)
         REFERENCES commits(repository_id, commit_sha)
         ON DELETE CASCADE
+);
+
+-- Full-text search index for commit messages and authors.
+CREATE VIRTUAL TABLE IF NOT EXISTS commits_fts
+USING fts5(
+    repository_id UNINDEXED,
+    commit_sha UNINDEXED,
+    message,
+    author_name
+);
+
+-- Automatically index newly inserted commits.
+CREATE TRIGGER IF NOT EXISTS commits_ai
+AFTER INSERT ON commits
+BEGIN
+    INSERT INTO commits_fts(
+        rowid, repository_id, commit_sha, message, author_name
+    )
+    VALUES (
+        new.rowid,
+        new.repository_id,
+        new.commit_sha,
+        new.message,
+        new.author_name
+    );
+END;
+
+-- Remove deleted commits from the full-text index.
+CREATE TRIGGER IF NOT EXISTS commits_ad
+AFTER DELETE ON commits
+BEGIN
+    DELETE FROM commits_fts
+    WHERE rowid = old.rowid;
+END;
+
+-- Keep the full-text index synchronized when commits are updated.
+CREATE TRIGGER IF NOT EXISTS commits_au
+AFTER UPDATE ON commits
+BEGIN
+    DELETE FROM commits_fts
+    WHERE rowid = old.rowid;
+
+    INSERT INTO commits_fts(
+        rowid, repository_id, commit_sha, message, author_name
+    )
+    VALUES (
+        new.rowid,
+        new.repository_id,
+        new.commit_sha,
+        new.message,
+        new.author_name
+    );
+END;
+
+-- Index commits that were already stored before FTS5 was introduced.
+INSERT INTO commits_fts(
+    rowid, repository_id, commit_sha, message, author_name
+)
+SELECT
+    c.rowid, c.repository_id, c.commit_sha, c.message, c.author_name
+FROM commits AS c
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM commits_fts AS f
+    WHERE f.rowid = c.rowid
 );
 """
 
