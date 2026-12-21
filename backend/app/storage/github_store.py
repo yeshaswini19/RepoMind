@@ -18,15 +18,8 @@ def save_github_repository(repository: dict) -> int:
         connection.execute(
             """
             INSERT INTO github_repositories (
-                github_id,
-                full_name,
-                owner,
-                name,
-                description,
-                default_branch,
-                html_url,
-                api_updated_at,
-                raw_json
+                github_id, full_name, owner, name, description,
+                default_branch, html_url, api_updated_at, raw_json
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 
@@ -69,18 +62,9 @@ def save_pull_requests(
             connection.execute(
                 """
                 INSERT INTO github_pull_requests (
-                    github_id,
-                    pr_number,
-                    github_pr_id,
-                    title,
-                    body,
-                    state,
-                    author_login,
-                    html_url,
-                    created_at,
-                    updated_at,
-                    closed_at,
-                    merged_at,
+                    github_id, pr_number, github_pr_id, title,
+                    body, state, author_login, html_url,
+                    created_at, updated_at, closed_at, merged_at,
                     raw_json
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -124,30 +108,21 @@ def save_issues(
     github_id: int,
     issues: list[dict],
 ) -> int:
-    """Insert or update GitHub issues."""
+    """Insert or update GitHub issues, excluding pull requests."""
+
+    saved_issues = [
+        issue for issue in issues
+        if "pull_request" not in issue
+    ]
 
     with get_connection() as connection:
-        for issue in issues:
-
-            # GitHub's issues endpoint can also return pull requests.
-            if "pull_request" in issue:
-                continue
-
+        for issue in saved_issues:
             connection.execute(
                 """
                 INSERT INTO github_issues (
-                    github_id,
-                    issue_number,
-                    github_issue_id,
-                    title,
-                    body,
-                    state,
-                    author_login,
-                    html_url,
-                    created_at,
-                    updated_at,
-                    closed_at,
-                    raw_json
+                    github_id, issue_number, github_issue_id,
+                    title, body, state, author_login, html_url,
+                    created_at, updated_at, closed_at, raw_json
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
@@ -181,10 +156,7 @@ def save_issues(
                 ),
             )
 
-    return len(pull_requests := [
-        issue for issue in issues
-        if "pull_request" not in issue
-    ])
+    return len(saved_issues)
 
 
 def save_pr_commits(
@@ -199,13 +171,9 @@ def save_pr_commits(
             connection.execute(
                 """
                 INSERT INTO github_pr_commits (
-                    github_id,
-                    pr_number,
-                    commit_sha,
-                    commit_position,
-                    association_source,
-                    association_confidence,
-                    raw_json
+                    github_id, pr_number, commit_sha,
+                    commit_position, association_source,
+                    association_confidence, raw_json
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?)
 
@@ -228,3 +196,207 @@ def save_pr_commits(
             )
 
     return len(commits)
+
+
+# =====================================================
+# PULL REQUEST REVIEW COMMENTS
+# =====================================================
+
+def save_pr_review_comments(
+    github_id: int,
+    pr_number: int,
+    comments: list[dict],
+) -> int:
+    """Insert or update inline pull request review comments."""
+
+    with get_connection() as connection:
+        for comment in comments:
+            connection.execute(
+                """
+                INSERT INTO github_pr_review_comments (
+                    github_comment_id,
+                    github_id,
+                    pr_number,
+                    review_id,
+                    in_reply_to_id,
+                    author_login,
+                    body,
+                    commit_id,
+                    original_commit_id,
+                    path,
+                    diff_hunk,
+                    position,
+                    original_position,
+                    line,
+                    original_line,
+                    side,
+                    start_line,
+                    original_start_line,
+                    start_side,
+                    created_at,
+                    updated_at,
+                    html_url,
+                    raw_json
+                )
+                VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+
+                ON CONFLICT(github_comment_id)
+                DO UPDATE SET
+                    review_id = excluded.review_id,
+                    in_reply_to_id = excluded.in_reply_to_id,
+                    author_login = excluded.author_login,
+                    body = excluded.body,
+                    commit_id = excluded.commit_id,
+                    original_commit_id = excluded.original_commit_id,
+                    path = excluded.path,
+                    diff_hunk = excluded.diff_hunk,
+                    position = excluded.position,
+                    original_position = excluded.original_position,
+                    line = excluded.line,
+                    original_line = excluded.original_line,
+                    side = excluded.side,
+                    start_line = excluded.start_line,
+                    original_start_line = excluded.original_start_line,
+                    start_side = excluded.start_side,
+                    updated_at = excluded.updated_at,
+                    html_url = excluded.html_url,
+                    fetched_at = CURRENT_TIMESTAMP,
+                    raw_json = excluded.raw_json
+                """,
+                (
+                    comment["id"],
+                    github_id,
+                    pr_number,
+                    comment.get("pull_request_review_id"),
+                    comment.get("in_reply_to_id"),
+                    (comment.get("user") or {}).get("login"),
+                    comment.get("body") or "",
+                    comment.get("commit_id"),
+                    comment.get("original_commit_id"),
+                    comment.get("path"),
+                    comment.get("diff_hunk"),
+                    comment.get("position"),
+                    comment.get("original_position"),
+                    comment.get("line"),
+                    comment.get("original_line"),
+                    comment.get("side"),
+                    comment.get("start_line"),
+                    comment.get("original_start_line"),
+                    comment.get("start_side"),
+                    comment.get("created_at"),
+                    comment.get("updated_at"),
+                    comment.get("html_url"),
+                    _serialize(comment),
+                ),
+            )
+
+    return len(comments)
+
+
+# =====================================================
+# PULL REQUEST CONVERSATION COMMENTS
+# =====================================================
+
+def save_pr_comments(
+    github_id: int,
+    pr_number: int,
+    comments: list[dict],
+) -> int:
+    """Insert or update general pull request conversation comments."""
+
+    with get_connection() as connection:
+        for comment in comments:
+            connection.execute(
+                """
+                INSERT INTO github_pr_comments (
+                    github_comment_id,
+                    github_id,
+                    pr_number,
+                    author_login,
+                    body,
+                    created_at,
+                    updated_at,
+                    html_url,
+                    raw_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+
+                ON CONFLICT(github_comment_id)
+                DO UPDATE SET
+                    author_login = excluded.author_login,
+                    body = excluded.body,
+                    updated_at = excluded.updated_at,
+                    html_url = excluded.html_url,
+                    fetched_at = CURRENT_TIMESTAMP,
+                    raw_json = excluded.raw_json
+                """,
+                (
+                    comment["id"],
+                    github_id,
+                    pr_number,
+                    (comment.get("user") or {}).get("login"),
+                    comment.get("body") or "",
+                    comment.get("created_at"),
+                    comment.get("updated_at"),
+                    comment.get("html_url"),
+                    _serialize(comment),
+                ),
+            )
+
+    return len(comments)
+
+
+# =====================================================
+# ISSUE COMMENTS
+# =====================================================
+
+def save_issue_comments(
+    github_id: int,
+    issue_number: int,
+    comments: list[dict],
+) -> int:
+    """Insert or update GitHub issue discussion comments."""
+
+    with get_connection() as connection:
+        for comment in comments:
+            connection.execute(
+                """
+                INSERT INTO github_issue_comments (
+                    github_comment_id,
+                    github_id,
+                    issue_number,
+                    author_login,
+                    body,
+                    created_at,
+                    updated_at,
+                    html_url,
+                    raw_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+
+                ON CONFLICT(github_comment_id)
+                DO UPDATE SET
+                    author_login = excluded.author_login,
+                    body = excluded.body,
+                    updated_at = excluded.updated_at,
+                    html_url = excluded.html_url,
+                    fetched_at = CURRENT_TIMESTAMP,
+                    raw_json = excluded.raw_json
+                """,
+                (
+                    comment["id"],
+                    github_id,
+                    issue_number,
+                    (comment.get("user") or {}).get("login"),
+                    comment.get("body") or "",
+                    comment.get("created_at"),
+                    comment.get("updated_at"),
+                    comment.get("html_url"),
+                    _serialize(comment),
+                ),
+            )
+
+    return len(comments)

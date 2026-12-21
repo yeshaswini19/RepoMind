@@ -74,7 +74,6 @@ USING fts5(
 );
 
 
--- Automatically index newly inserted commits.
 CREATE TRIGGER IF NOT EXISTS commits_ai
 AFTER INSERT ON commits
 BEGIN
@@ -91,7 +90,6 @@ BEGIN
 END;
 
 
--- Remove deleted commits from the full-text index.
 CREATE TRIGGER IF NOT EXISTS commits_ad
 AFTER DELETE ON commits
 BEGIN
@@ -100,7 +98,6 @@ BEGIN
 END;
 
 
--- Keep the full-text index synchronized when commits are updated.
 CREATE TRIGGER IF NOT EXISTS commits_au
 AFTER UPDATE ON commits
 BEGIN
@@ -120,7 +117,6 @@ BEGIN
 END;
 
 
--- Backfill commits that existed before FTS5 was introduced.
 INSERT INTO commits_fts(
     rowid, repository_id, commit_sha, message, author_name
 )
@@ -247,6 +243,109 @@ CREATE TABLE IF NOT EXISTS github_pr_commits (
 
 
 -- =====================================================
+-- GITHUB PR REVIEW COMMENTS
+-- Inline comments attached to code diffs.
+-- =====================================================
+
+CREATE TABLE IF NOT EXISTS github_pr_review_comments (
+    github_comment_id INTEGER PRIMARY KEY,
+    github_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    review_id INTEGER,
+    in_reply_to_id INTEGER,
+
+    author_login TEXT,
+    body TEXT NOT NULL,
+
+    commit_id TEXT,
+    original_commit_id TEXT,
+
+    path TEXT,
+    diff_hunk TEXT,
+
+    position INTEGER,
+    original_position INTEGER,
+
+    line INTEGER,
+    original_line INTEGER,
+    side TEXT,
+
+    start_line INTEGER,
+    original_start_line INTEGER,
+    start_side TEXT,
+
+    created_at TEXT,
+    updated_at TEXT,
+    html_url TEXT,
+
+    fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    raw_json TEXT NOT NULL,
+
+    FOREIGN KEY (github_id, pr_number)
+        REFERENCES github_pull_requests(github_id, pr_number)
+        ON DELETE CASCADE,
+
+    CHECK (json_valid(raw_json))
+);
+
+
+-- =====================================================
+-- GITHUB PR CONVERSATION COMMENTS
+-- General discussion comments on pull requests.
+-- =====================================================
+
+CREATE TABLE IF NOT EXISTS github_pr_comments (
+    github_comment_id INTEGER PRIMARY KEY,
+    github_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+
+    author_login TEXT,
+    body TEXT NOT NULL,
+
+    created_at TEXT,
+    updated_at TEXT,
+    html_url TEXT,
+
+    fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    raw_json TEXT NOT NULL,
+
+    FOREIGN KEY (github_id, pr_number)
+        REFERENCES github_pull_requests(github_id, pr_number)
+        ON DELETE CASCADE,
+
+    CHECK (json_valid(raw_json))
+);
+
+
+-- =====================================================
+-- GITHUB ISSUE COMMENTS
+-- General discussion comments on issues.
+-- =====================================================
+
+CREATE TABLE IF NOT EXISTS github_issue_comments (
+    github_comment_id INTEGER PRIMARY KEY,
+    github_id INTEGER NOT NULL,
+    issue_number INTEGER NOT NULL,
+
+    author_login TEXT,
+    body TEXT NOT NULL,
+
+    created_at TEXT,
+    updated_at TEXT,
+    html_url TEXT,
+
+    fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    raw_json TEXT NOT NULL,
+
+    FOREIGN KEY (github_id, issue_number)
+        REFERENCES github_issues(github_id, issue_number)
+        ON DELETE CASCADE,
+
+    CHECK (json_valid(raw_json))
+);
+
+
+-- =====================================================
 -- REMOTE REPOSITORY TO LOCAL CLONE MAPPING
 -- =====================================================
 
@@ -284,6 +383,32 @@ ON github_issues(github_id, state);
 
 CREATE INDEX IF NOT EXISTS idx_github_pr_commits_sha
 ON github_pr_commits(commit_sha);
+
+
+-- =====================================================
+-- DISCUSSION LOOKUP INDEXES
+-- =====================================================
+
+CREATE INDEX IF NOT EXISTS idx_pr_review_comments_parent
+ON github_pr_review_comments(github_id, pr_number);
+
+CREATE INDEX IF NOT EXISTS idx_pr_review_comments_author
+ON github_pr_review_comments(author_login);
+
+CREATE INDEX IF NOT EXISTS idx_pr_review_comments_path
+ON github_pr_review_comments(github_id, pr_number, path);
+
+CREATE INDEX IF NOT EXISTS idx_pr_comments_parent
+ON github_pr_comments(github_id, pr_number);
+
+CREATE INDEX IF NOT EXISTS idx_pr_comments_author
+ON github_pr_comments(author_login);
+
+CREATE INDEX IF NOT EXISTS idx_issue_comments_parent
+ON github_issue_comments(github_id, issue_number);
+
+CREATE INDEX IF NOT EXISTS idx_issue_comments_author
+ON github_issue_comments(author_login);
 
 """
 
