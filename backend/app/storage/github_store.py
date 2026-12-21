@@ -400,3 +400,67 @@ def save_issue_comments(
             )
 
     return len(comments)
+
+
+# =====================================================
+# LOCAL REPOSITORY TO GITHUB REPOSITORY MAPPING
+# =====================================================
+
+def link_repository_clone(
+    repository_id: int,
+    github_id: int,
+) -> bool:
+    """
+    Link a local repository to a GitHub repository.
+
+    Multiple GitHub repositories can be linked to one
+    local repository.
+
+    Returns True if a new mapping was created.
+    Returns False if the mapping already existed.
+    """
+
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO github_repository_clones (
+                github_id,
+                repository_id
+            )
+            VALUES (?, ?)
+            ON CONFLICT(github_id, repository_id) DO NOTHING
+            """,
+            (github_id, repository_id),
+        )
+
+        return cursor.rowcount == 1
+
+
+def get_linked_github_repositories(
+    repository_id: int,
+) -> list[dict]:
+    """
+    Retrieve all GitHub repositories linked to a local repository.
+    """
+
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT
+                gr.github_id,
+                gr.full_name,
+                gr.owner,
+                gr.name,
+                gr.description,
+                gr.default_branch,
+                gr.html_url
+            FROM github_repository_clones AS gc
+            JOIN github_repositories AS gr
+                ON gc.github_id = gr.github_id
+            WHERE gc.repository_id = ?
+            ORDER BY gr.full_name
+            """,
+            (repository_id,),
+        ).fetchall()
+
+    return [dict(row) for row in rows]

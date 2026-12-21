@@ -1,6 +1,6 @@
 
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, call
 
 from backend.app.ingestion.github_ingestor import (
     ingest_github_repository,
@@ -31,6 +31,7 @@ def mock_savers(monkeypatch):
         "review_comments": MagicMock(return_value=1),
         "pr_comments": MagicMock(return_value=1),
         "issue_comments": MagicMock(return_value=1),
+        "link_repository": MagicMock(return_value=True),
     }
 
     functions = {
@@ -41,6 +42,7 @@ def mock_savers(monkeypatch):
         "save_pr_review_comments": savers["review_comments"],
         "save_pr_comments": savers["pr_comments"],
         "save_issue_comments": savers["issue_comments"],
+        "link_repository_clone": savers["link_repository"],
     }
 
     for name, mock_function in functions.items():
@@ -95,6 +97,7 @@ def test_successful_ingestion(mock_client, mock_savers):
     result = ingest_github_repository("fastapi", "fastapi")
 
     assert result["repository_saved"] is True
+    assert result["repository_linked"] is False
     assert result["pull_requests_saved"] == 1
     assert result["issues_saved"] == 1
     assert result["pr_commits_saved"] == 2
@@ -281,6 +284,118 @@ def test_zero_limits_skip_respective_categories(
     mock_client.list_pull_requests.assert_not_called()
     mock_client.list_issues.assert_not_called()
     mock_client.get_paginated.assert_not_called()
+
+
+def test_automatic_local_repository_linking(
+    mock_client,
+    mock_savers,
+    monkeypatch,
+):
+    from backend.app.ingestion import github_ingestor
+
+    mock_client.get_repository.return_value = {"id": 12345}
+    mock_client.list_pull_requests.return_value = []
+    mock_client.list_issues.return_value = []
+
+    monkeypatch.setattr(
+        github_ingestor,
+        "_get_local_repository_id",
+        lambda path: 7,
+    )
+
+    result = ingest_github_repository(
+        "yeshaswini19",
+        "RepoMind",
+        repository_path="C:/projects/RepoMind",
+    )
+
+    assert result["repository_saved"] is True
+    assert result["repository_linked"] is True
+
+    mock_savers["link_repository"].assert_called_once_with(
+        7,
+        12345,
+    )
+
+
+def test_repository_linking_preserves_repository_isolation(
+    mock_client,
+    mock_savers,
+    monkeypatch,
+):
+    from backend.app.ingestion import github_ingestor
+
+    mock_client.get_repository.return_value = {"id": 12345}
+    mock_client.list_pull_requests.return_value = []
+    mock_client.list_issues.return_value = []
+
+    repository_ids = {
+        "C:/projects/RepoMind": 7,
+        "C:/projects/AirPen": 12,
+    }
+
+    monkeypatch.setattr(
+        github_ingestor,
+        "_get_local_repository_id",
+        lambda path: repository_ids[str(path)],
+    )
+
+    first_result = ingest_github_repository(
+        "yeshaswini19",
+        "RepoMind",
+        repository_path="C:/projects/RepoMind",
+    )
+
+    second_result = ingest_github_repository(
+        "yeshaswini19",
+        "RepoMind",
+        repository_path="C:/projects/AirPen",
+    )
+
+    assert first_result["repository_linked"] is True
+    assert second_result["repository_linked"] is True
+
+    assert mock_savers["link_repository"].call_args_list == [
+    call(7, 12345),
+    call(12, 12345),
+]
+
+
+def test_linking_failure_does_not_stop_github_ingestion(
+    mock_client,
+    mock_savers,
+    monkeypatch,
+):
+    from backend.app.ingestion import github_ingestor
+
+    mock_client.get_repository.return_value = {"id": 12345}
+    mock_client.list_pull_requests.return_value = []
+    mock_client.list_issues.return_value = []
+
+    monkeypatch.setattr(
+        github_ingestor,
+        "_get_local_repository_id",
+        lambda path: 7,
+    )
+
+    mock_savers["link_repository"].side_effect = Exception(
+        "Database linking failed"
+    )
+
+    result = ingest_github_repository(
+        "yeshaswini19",
+        "RepoMind",
+        repository_path="C:/projects/RepoMind",
+    )
+
+    assert result["repository_saved"] is True
+    assert result["repository_linked"] is False
+
+    assert result["errors"][0]["stage"] == "repository_link"
+
+    # Other ingestion stages should still run.
+    mock_client.list_pull_requests.assert_called_once()
+    mock_client.list_issues.assert_called_once()
 
 
 @pytest.mark.parametrize(
