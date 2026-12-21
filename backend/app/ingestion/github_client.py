@@ -31,21 +31,50 @@ class GitHubClient:
         return response.json()
 
     def get_paginated(self, endpoint: str) -> list[dict]:
-        """Fetch all pages from a GitHub API endpoint."""
+        """
+        Fetch all pages from a GitHub API endpoint.
+
+        Follows GitHub's Link header and prevents pagination loops.
+        """
         results = []
         url = endpoint
         params = {"per_page": 100}
+        visited_urls = set()
 
         while url:
-            response = self.client.get(url, params=params)
+            # Build the request and resolve its complete URL.
+            request = self.client.build_request(
+                "GET",
+                url,
+                params=params,
+            )
+
+            request_url = str(request.url)
+
+            # Prevent repeated requests and infinite pagination loops.
+            if request_url in visited_urls:
+                raise RuntimeError(
+                    f"Pagination loop detected at: {request_url}"
+                )
+
+            visited_urls.add(request_url)
+
+            response = self.client.send(request)
             response.raise_for_status()
 
-            results.extend(response.json())
+            data = response.json()
 
-            # Follow GitHub's pagination Link header.
-            next_url = response.links.get("next", {}).get("url")
+            if not isinstance(data, list):
+                raise ValueError(
+                    "Expected a list response from GitHub API."
+                )
 
-            url = next_url
+            results.extend(data)
+
+            # Follow GitHub's next-page URL.
+            url = response.links.get("next", {}).get("url")
+
+            # Next-page URLs already contain their query parameters.
             params = None
 
         return results

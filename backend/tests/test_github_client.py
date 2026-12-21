@@ -101,3 +101,99 @@ def test_empty_pull_requests(github_client):
     assert github_client.list_pull_requests(
         "fastapi", "fastapi"
     ) == []
+
+def test_pagination_fetches_multiple_pages():
+    """Verify that the client follows GitHub's next-page URL."""
+    requests = []
+
+    def handler(request):
+        requests.append(str(request.url))
+
+        if "page=2" in str(request.url):
+            return httpx.Response(
+                200,
+                json=[{"number": 2, "title": "Second PR"}],
+            )
+
+        return httpx.Response(
+            200,
+            json=[{"number": 1, "title": "First PR"}],
+            headers={
+                "Link": (
+                    '<https://api.github.com/repos/fastapi/fastapi/'
+                    'pulls?page=2>; rel="next"'
+                )
+            },
+        )
+
+    client = GitHubClient()
+    client.client.close()
+    client.client = httpx.Client(
+        base_url=client.BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        results = client.get_paginated(
+            "/repos/fastapi/fastapi/pulls"
+        )
+
+        assert len(results) == 2
+        assert results[0]["number"] == 1
+        assert results[1]["number"] == 2
+        assert len(requests) == 2
+
+    finally:
+        client.close()
+
+
+def test_pagination_rejects_invalid_response():
+    """Reject an unexpected non-list API response."""
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={"message": "Unexpected response"},
+        )
+
+    client = GitHubClient()
+    client.client.close()
+    client.client = httpx.Client(
+        base_url=client.BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        with pytest.raises(ValueError):
+            client.get_paginated("/repos/fastapi/fastapi/pulls")
+    finally:
+        client.close()
+
+
+def test_pagination_detects_repeated_next_url():
+    """Prevent an infinite loop if GitHub repeats a next URL."""
+    def handler(request):
+        return httpx.Response(
+            200,
+            json=[{"number": 1}],
+            headers={
+                "Link": (
+                    '<https://api.github.com/repos/fastapi/fastapi/'
+                    'pulls?page=2>; rel="next"'
+                )
+            },
+        )
+
+    client = GitHubClient()
+    client.client.close()
+    client.client = httpx.Client(
+        base_url=client.BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="Pagination loop"):
+            client.get_paginated(
+                "/repos/fastapi/fastapi/pulls?page=2"
+            )
+    finally:
+        client.close()
