@@ -1,6 +1,8 @@
+
 GitPython
 fastapi
 uvicorn[standard]
 pydantic
 pytest
 httpx
+python-dotenv

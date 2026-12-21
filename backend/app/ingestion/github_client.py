@@ -1,6 +1,15 @@
 
+import os
 import time
+from pathlib import Path
+
 import httpx
+from dotenv import load_dotenv
+
+
+# Load environment variables from the RepoMind project root.
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+load_dotenv(PROJECT_ROOT / ".env")
 
 
 class GitHubClient:
@@ -18,6 +27,11 @@ class GitHubClient:
     MAX_RETRY_DELAY = 60
 
     def __init__(self, token: str | None = None):
+        # Use an explicitly supplied token first.
+        # Otherwise, load the token from the environment.
+        if token is None:
+            token = os.getenv("GITHUB_TOKEN")
+
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -117,18 +131,30 @@ class GitHubClient:
 
         return response.json()
 
-    def get_paginated(self, endpoint: str) -> list[dict]:
+    def get_paginated(
+        self,
+        endpoint: str,
+        max_pages: int | None = None,
+    ) -> list[dict]:
         """
-        Fetch all pages from a GitHub API endpoint.
+        Fetch pages from a GitHub API endpoint.
 
         Follows GitHub's Link header and prevents pagination loops.
-        Uses retry handling for every page.
+
+        Args:
+            endpoint: GitHub API endpoint.
+            max_pages: Maximum number of pages to fetch.
+                       None means fetch all available pages.
         """
+
+        if max_pages is not None and max_pages < 1:
+            raise ValueError("max_pages must be at least 1 or None.")
 
         results = []
         url = endpoint
         params = {"per_page": 100}
         visited_urls = set()
+        pages_fetched = 0
 
         while url:
 
@@ -157,6 +183,11 @@ class GitHubClient:
                 )
 
             results.extend(data)
+            pages_fetched += 1
+
+            # Stop once the requested page limit is reached.
+            if max_pages is not None and pages_fetched >= max_pages:
+                break
 
             url = response.links.get("next", {}).get("url")
             params = None
@@ -168,10 +199,13 @@ class GitHubClient:
         owner: str,
         repo: str,
         state: str = "all",
+        max_pages: int | None = None,
     ) -> list[dict]:
-        """Fetch pull requests."""
+        """Fetch pull requests with an optional page limit."""
+
         return self.get_paginated(
-            f"/repos/{owner}/{repo}/pulls?state={state}"
+            f"/repos/{owner}/{repo}/pulls?state={state}",
+            max_pages=max_pages,
         )
 
     def list_issues(
@@ -179,11 +213,13 @@ class GitHubClient:
         owner: str,
         repo: str,
         state: str = "all",
+        max_pages: int | None = None,
     ) -> list[dict]:
         """Fetch issues, excluding pull requests."""
 
         issues = self.get_paginated(
-            f"/repos/{owner}/{repo}/issues?state={state}"
+            f"/repos/{owner}/{repo}/issues?state={state}",
+            max_pages=max_pages,
         )
 
         return [
@@ -193,6 +229,7 @@ class GitHubClient:
 
     def close(self):
         """Close the HTTP connection."""
+
         self.client.close()
 
     def __enter__(self):

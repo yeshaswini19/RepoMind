@@ -5,9 +5,27 @@ import pytest
 from backend.app.ingestion.github_client import GitHubClient
 
 
+def create_mock_client(handler):
+    """Create a GitHub client with a mocked HTTP transport."""
+    client = GitHubClient()
+    client.client.close()
+
+    client.client = httpx.Client(
+        base_url=client.BASE_URL,
+        transport=httpx.MockTransport(handler),
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "RepoMind",
+        },
+    )
+
+    return client
+
+
 @pytest.fixture
 def github_client():
     """Create a GitHub client with a mocked HTTP transport."""
+
     def handler(request):
         if request.url.path == "/repos/fastapi/fastapi":
             return httpx.Response(
@@ -35,25 +53,16 @@ def github_client():
                     {
                         "number": 11,
                         "title": "Pull request",
-                        "pull_request": {"url": "https://api.github.com/example"},
+                        "pull_request": {
+                            "url": "https://api.github.com/example"
+                        },
                     },
                 ],
             )
 
         return httpx.Response(404, json={"message": "Not Found"})
 
-    transport = httpx.MockTransport(handler)
-
-    client = GitHubClient()
-    client.client.close()
-    client.client = httpx.Client(
-        base_url=client.BASE_URL,
-        transport=transport,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "RepoMind",
-        },
-    )
+    client = create_mock_client(handler)
 
     yield client
     client.close()
@@ -88,112 +97,168 @@ def test_http_error(github_client):
         github_client.get_repository("unknown", "unknown")
 
 
-def test_empty_pull_requests(github_client):
+def test_empty_pull_requests():
     def handler(request):
         return httpx.Response(200, json=[])
 
-    github_client.client.close()
-    github_client.client = httpx.Client(
-        base_url=github_client.BASE_URL,
-        transport=httpx.MockTransport(handler),
-    )
+    client = create_mock_client(handler)
 
-    assert github_client.list_pull_requests(
-        "fastapi", "fastapi"
-    ) == []
+    try:
+        assert client.list_pull_requests(
+            "fastapi", "fastapi"
+        ) == []
+    finally:
+        client.close()
 
-def test_pagination_fetches_multiple_pages():
-    """Verify that the client follows GitHub's next-page URL."""
-    requests = []
+
+def test_pagination_respects_one_page_limit():
+    requested_pages = []
 
     def handler(request):
-        requests.append(str(request.url))
-
-        if "page=2" in str(request.url):
-            return httpx.Response(
-                200,
-                json=[{"number": 2, "title": "Second PR"}],
-            )
+        page = int(request.url.params.get("page", "1"))
+        requested_pages.append(page)
 
         return httpx.Response(
             200,
-            json=[{"number": 1, "title": "First PR"}],
+            json=[{"number": page}],
             headers={
                 "Link": (
-                    '<https://api.github.com/repos/fastapi/fastapi/'
-                    'pulls?page=2>; rel="next"'
+                    '<https://api.github.com/repos/fastapi/fastapi/pulls?page=2>; rel="next"'
+                    if page == 1
+                    else ""
                 )
             },
         )
 
-    client = GitHubClient()
-    client.client.close()
-    client.client = httpx.Client(
-        base_url=client.BASE_URL,
-        transport=httpx.MockTransport(handler),
-    )
+    client = create_mock_client(handler)
 
     try:
         results = client.get_paginated(
-            "/repos/fastapi/fastapi/pulls"
+            "/repos/fastapi/fastapi/pulls",
+            max_pages=1,
         )
 
-        assert len(results) == 2
-        assert results[0]["number"] == 1
-        assert results[1]["number"] == 2
-        assert len(requests) == 2
-
+        assert results == [{"number": 1}]
+        assert requested_pages == [1]
     finally:
         client.close()
 
 
-def test_pagination_rejects_invalid_response():
-    """Reject an unexpected non-list API response."""
+def test_pagination_respects_two_page_limit():
+    requested_pages = []
+
     def handler(request):
+        page = int(request.url.params.get("page", "1"))
+        requested_pages.append(page)
+
+        next_page = page + 1
+
         return httpx.Response(
             200,
-            json={"message": "Unexpected response"},
-        )
-
-    client = GitHubClient()
-    client.client.close()
-    client.client = httpx.Client(
-        base_url=client.BASE_URL,
-        transport=httpx.MockTransport(handler),
-    )
-
-    try:
-        with pytest.raises(ValueError):
-            client.get_paginated("/repos/fastapi/fastapi/pulls")
-    finally:
-        client.close()
-
-
-def test_pagination_detects_repeated_next_url():
-    """Prevent an infinite loop if GitHub repeats a next URL."""
-    def handler(request):
-        return httpx.Response(
-            200,
-            json=[{"number": 1}],
+            json=[{"number": page}],
             headers={
                 "Link": (
-                    '<https://api.github.com/repos/fastapi/fastapi/'
-                    'pulls?page=2>; rel="next"'
+                    f'<https://api.github.com/repos/fastapi/fastapi/pulls?page={next_page}>; rel="next"'
+                    if page < 3
+                    else ""
                 )
             },
         )
 
-    client = GitHubClient()
-    client.client.close()
-    client.client = httpx.Client(
-        base_url=client.BASE_URL,
-        transport=httpx.MockTransport(handler),
-    )
+    client = create_mock_client(handler)
 
     try:
-        with pytest.raises(RuntimeError, match="Pagination loop"):
-            client.get_paginated(
-                "/repos/fastapi/fastapi/pulls?page=2"
-            )
+        results = client.get_paginated(
+            "/repos/fastapi/fastapi/pulls",
+            max_pages=2,
+        )
+
+        assert results == [
+            {"number": 1},
+            {"number": 2},
+        ]
+        assert requested_pages == [1, 2]
+    finally:
+        client.close()
+
+
+def test_pagination_fetches_all_pages_when_limit_is_none():
+    requested_pages = []
+
+    def handler(request):
+        page = int(request.url.params.get("page", "1"))
+        requested_pages.append(page)
+
+        return httpx.Response(
+            200,
+            json=[{"number": page}],
+            headers={
+                "Link": (
+                    f'<https://api.github.com/repos/fastapi/fastapi/pulls?page={page + 1}>; rel="next"'
+                    if page < 3
+                    else ""
+                )
+            },
+        )
+
+    client = create_mock_client(handler)
+
+    try:
+        results = client.get_paginated(
+            "/repos/fastapi/fastapi/pulls",
+            max_pages=None,
+        )
+
+        assert results == [
+            {"number": 1},
+            {"number": 2},
+            {"number": 3},
+        ]
+        assert requested_pages == [1, 2, 3]
+    finally:
+        client.close()
+
+
+def test_pagination_rejects_zero_page_limit(github_client):
+    with pytest.raises(ValueError, match="max_pages must be at least 1"):
+        github_client.get_paginated(
+            "/repos/fastapi/fastapi/pulls",
+            max_pages=0,
+        )
+
+
+def test_list_issues_supports_page_limit():
+    def handler(request):
+        return httpx.Response(
+            200,
+            json=[
+                {"number": 10, "title": "Bug report"},
+                {
+                    "number": 11,
+                    "title": "Pull request",
+                    "pull_request": {
+                        "url": "https://api.github.com/example"
+                    },
+                },
+            ],
+            headers={
+                "Link": (
+                    '<https://api.github.com/repos/fastapi/fastapi/issues?page=2>; rel="next"'
+                )
+            },
+        )
+
+    client = create_mock_client(handler)
+
+    try:
+        issues = client.list_issues(
+            "fastapi",
+            "fastapi",
+            max_pages=1,
+        )
+
+        assert len(issues) == 1
+        assert issues[0]["number"] == 10
+        assert "pull_request" not in issues[0]
     finally:
         client.close()

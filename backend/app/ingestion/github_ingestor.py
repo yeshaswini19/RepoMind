@@ -12,13 +12,47 @@ from backend.app.storage.github_store import (
 )
 
 
+def _validate_limit(name: str, value: int | None, allow_zero: bool = False):
+    """Validate an optional ingestion limit."""
+
+    if value is None:
+        return
+
+    minimum = 0 if allow_zero else 1
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"{name} must be an integer greater than or equal to "
+            f"{minimum}, or None."
+        )
+
+
+def _pages_for_limit(max_items: int | None) -> int | None:
+    """
+    Calculate the number of 100-record API pages needed.
+
+    None means unlimited pagination.
+    """
+
+    if max_items is None:
+        return None
+
+    if max_items == 0:
+        return 0
+
+    return (max_items + 99) // 100
+
+
 def ingest_github_repository(
     owner: str,
     repo: str,
     token: str | None = None,
+    max_prs: int | None = 5,
+    max_issues: int | None = 5,
+    max_detail_pages: int | None = 1,
 ) -> dict:
     """
-    Fetch and persist GitHub repository data.
+    Fetch and persist GitHub repository data with configurable limits.
 
     Ingests:
     - Repository metadata
@@ -29,10 +63,23 @@ def ingest_github_repository(
     - PR conversation comments
     - Issue comments
 
+    Limits:
+    - max_prs: Maximum number of pull requests to process.
+    - max_issues: Maximum number of regular issues to process.
+    - max_detail_pages: Maximum pages fetched for each PR/issue detail
+      endpoint, including commits and comments.
+
+    Pass None for unlimited ingestion.
+    Pass 0 for max_prs or max_issues to skip that category.
+
     Each ingestion stage is handled independently so that
     a failure in one stage does not discard successful data
     from other stages.
     """
+
+    _validate_limit("max_prs", max_prs, allow_zero=True)
+    _validate_limit("max_issues", max_issues, allow_zero=True)
+    _validate_limit("max_detail_pages", max_detail_pages)
 
     result = {
         "repository": f"{owner}/{repo}",
@@ -67,44 +114,58 @@ def ingest_github_repository(
             return result
 
         # 2. Fetch and save pull requests.
-        try:
-            pull_requests = client.list_pull_requests(
-                owner,
-                repo,
-            )
+        pull_requests = []
 
-            result["pull_requests_saved"] = save_pull_requests(
-                github_id,
-                pull_requests,
-            )
+        if max_prs != 0:
+            try:
+                pull_requests = client.list_pull_requests(
+                    owner,
+                    repo,
+                    max_pages=_pages_for_limit(max_prs),
+                )
 
-        except Exception as exc:
-            result["errors"].append({
-                "stage": "pull_requests",
-                "error": str(exc),
-            })
+                if max_prs is not None:
+                    pull_requests = pull_requests[:max_prs]
 
-            pull_requests = []
+                result["pull_requests_saved"] = save_pull_requests(
+                    github_id,
+                    pull_requests,
+                )
 
-        # 3. Fetch and save issues.
-        try:
-            issues = client.list_issues(
-                owner,
-                repo,
-            )
+            except Exception as exc:
+                result["errors"].append({
+                    "stage": "pull_requests",
+                    "error": str(exc),
+                })
 
-            result["issues_saved"] = save_issues(
-                github_id,
-                issues,
-            )
+                pull_requests = []
 
-        except Exception as exc:
-            result["errors"].append({
-                "stage": "issues",
-                "error": str(exc),
-            })
+        # 3. Fetch and save regular issues.
+        issues = []
 
-            issues = []
+        if max_issues != 0:
+            try:
+                issues = client.list_issues(
+                    owner,
+                    repo,
+                    max_pages=_pages_for_limit(max_issues),
+                )
+
+                if max_issues is not None:
+                    issues = issues[:max_issues]
+
+                result["issues_saved"] = save_issues(
+                    github_id,
+                    issues,
+                )
+
+            except Exception as exc:
+                result["errors"].append({
+                    "stage": "issues",
+                    "error": str(exc),
+                })
+
+                issues = []
 
         # 4. Fetch commits and discussions for each PR.
         for pr in pull_requests:
@@ -114,7 +175,8 @@ def ingest_github_repository(
             # 4A. Fetch PR-associated commits.
             try:
                 commits = client.get_paginated(
-                    f"/repos/{owner}/{repo}/pulls/{pr_number}/commits"
+                    f"/repos/{owner}/{repo}/pulls/{pr_number}/commits",
+                    max_pages=max_detail_pages,
                 )
 
                 result["pr_commits_saved"] += save_pr_commits(
@@ -133,7 +195,8 @@ def ingest_github_repository(
             # 4B. Fetch inline PR review comments.
             try:
                 review_comments = client.get_paginated(
-                    f"/repos/{owner}/{repo}/pulls/{pr_number}/comments"
+                    f"/repos/{owner}/{repo}/pulls/{pr_number}/comments",
+                    max_pages=max_detail_pages,
                 )
 
                 result["pr_review_comments_saved"] += (
@@ -154,7 +217,8 @@ def ingest_github_repository(
             # 4C. Fetch general PR conversation comments.
             try:
                 pr_comments = client.get_paginated(
-                    f"/repos/{owner}/{repo}/issues/{pr_number}/comments"
+                    f"/repos/{owner}/{repo}/issues/{pr_number}/comments",
+                    max_pages=max_detail_pages,
                 )
 
                 result["pr_comments_saved"] += save_pr_comments(
@@ -177,7 +241,8 @@ def ingest_github_repository(
 
             try:
                 issue_comments = client.get_paginated(
-                    f"/repos/{owner}/{repo}/issues/{issue_number}/comments"
+                    f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
+                    max_pages=max_detail_pages,
                 )
 
                 result["issue_comments_saved"] += (

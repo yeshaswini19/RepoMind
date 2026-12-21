@@ -54,7 +54,7 @@ def test_review_comment_failure_does_not_stop_other_pr_stages(
         pull_requests=[{"number": 42}],
     )
 
-    def endpoint_response(endpoint):
+    def endpoint_response(endpoint, max_pages=None):
         if endpoint.endswith("/pulls/42/comments"):
             raise RuntimeError("Review comments endpoint unavailable")
 
@@ -82,6 +82,9 @@ def test_review_comment_failure_does_not_stop_other_pr_stages(
     mock_savers["save_pr_comments"].assert_called_once()
     mock_savers["save_pr_review_comments"].assert_not_called()
 
+    for call in mock_client.get_paginated.call_args_list:
+        assert call.kwargs["max_pages"] == 1
+
 
 def test_pr_comment_failure_does_not_stop_issue_comment_ingestion(
     mock_client,
@@ -93,7 +96,7 @@ def test_pr_comment_failure_does_not_stop_issue_comment_ingestion(
         issues=[{"number": 50}],
     )
 
-    def endpoint_response(endpoint):
+    def endpoint_response(endpoint, max_pages=None):
         if endpoint.endswith("/issues/42/comments"):
             raise RuntimeError("PR conversation comments unavailable")
 
@@ -133,7 +136,7 @@ def test_issue_comment_failure_does_not_stop_other_issues(
         ],
     )
 
-    def endpoint_response(endpoint):
+    def endpoint_response(endpoint, max_pages=None):
         if endpoint.endswith("/issues/50/comments"):
             raise RuntimeError("Issue 50 comments unavailable")
 

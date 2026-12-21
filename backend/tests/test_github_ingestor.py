@@ -66,7 +66,7 @@ def test_successful_ingestion(mock_client, mock_savers):
         {"number": 50},
     ]
 
-    def get_endpoint_data(endpoint):
+    def get_endpoint_data(endpoint, max_pages=None):
         if endpoint.endswith("/pulls/42/commits"):
             return [
                 {"sha": "abc123"},
@@ -110,6 +110,20 @@ def test_successful_ingestion(mock_client, mock_savers):
     assert mock_savers["review_comments"].called
     assert mock_savers["pr_comments"].called
     assert mock_savers["issue_comments"].called
+
+    mock_client.list_pull_requests.assert_called_once_with(
+        "fastapi",
+        "fastapi",
+        max_pages=1,
+    )
+    mock_client.list_issues.assert_called_once_with(
+        "fastapi",
+        "fastapi",
+        max_pages=1,
+    )
+
+    for call in mock_client.get_paginated.call_args_list:
+        assert call.kwargs["max_pages"] == 1
 
 
 def test_repository_failure_stops_ingestion(mock_client, mock_savers):
@@ -168,7 +182,7 @@ def test_issue_failure_does_not_stop_pr_ingestion(
         "Issue API failed"
     )
 
-    def get_endpoint_data(endpoint):
+    def get_endpoint_data(endpoint, max_pages=None):
         if endpoint.endswith("/pulls/42/commits"):
             return [{"sha": "abc123"}]
 
@@ -197,7 +211,7 @@ def test_individual_pr_failure_does_not_stop_other_prs(
 
     mock_client.list_issues.return_value = []
 
-    def get_endpoint_data(endpoint):
+    def get_endpoint_data(endpoint, max_pages=None):
         if endpoint.endswith("/pulls/42/commits"):
             raise Exception("First PR failed")
 
@@ -229,11 +243,14 @@ def test_empty_repository_data(mock_client, mock_savers):
     mock_client.list_pull_requests.return_value = []
     mock_client.list_issues.return_value = []
 
+    mock_savers["pull_requests"].return_value = 0
+    mock_savers["issues"].return_value = 0
+
     result = ingest_github_repository("fastapi", "fastapi")
 
     assert result["repository_saved"] is True
-    assert result["pull_requests_saved"] == 1
-    assert result["issues_saved"] == 1
+    assert result["pull_requests_saved"] == 0
+    assert result["issues_saved"] == 0
 
     assert result["pr_commits_saved"] == 0
     assert result["pr_review_comments_saved"] == 0
@@ -244,3 +261,51 @@ def test_empty_repository_data(mock_client, mock_savers):
     assert result["failed_issues"] == []
 
     mock_client.get_paginated.assert_not_called()
+
+
+def test_zero_limits_skip_respective_categories(
+    mock_client,
+    mock_savers,
+):
+    mock_client.get_repository.return_value = {"id": 12345}
+
+    result = ingest_github_repository(
+        "fastapi",
+        "fastapi",
+        max_prs=0,
+        max_issues=0,
+    )
+
+    assert result["repository_saved"] is True
+
+    mock_client.list_pull_requests.assert_not_called()
+    mock_client.list_issues.assert_not_called()
+    mock_client.get_paginated.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("argument", "value"),
+    [
+        ("max_prs", -1),
+        ("max_prs", True),
+        ("max_issues", -1),
+        ("max_issues", True),
+        ("max_detail_pages", 0),
+        ("max_detail_pages", -1),
+        ("max_detail_pages", True),
+    ],
+)
+def test_invalid_limits_are_rejected(
+    mock_client,
+    mock_savers,
+    argument,
+    value,
+):
+    with pytest.raises(ValueError):
+        ingest_github_repository(
+            "fastapi",
+            "fastapi",
+            **{argument: value},
+        )
+
+    mock_client.get_repository.assert_not_called()
