@@ -1,4 +1,5 @@
 
+import time
 import httpx
 
 
@@ -6,6 +7,15 @@ class GitHubClient:
     """Client for retrieving public GitHub repository data."""
 
     BASE_URL = "https://api.github.com"
+
+    MAX_RETRIES = 3
+
+    RETRYABLE_STATUS_CODES = {
+        429, 500, 502, 503, 504
+    }
+
+    BASE_RETRY_DELAY = 1
+    MAX_RETRY_DELAY = 60
 
     def __init__(self, token: str | None = None):
         headers = {
@@ -24,10 +34,87 @@ class GitHubClient:
             follow_redirects=True,
         )
 
+    def _send_with_retry(
+        self,
+        request: httpx.Request,
+    ) -> httpx.Response:
+        """Send an HTTP request with retry handling."""
+
+        for attempt in range(self.MAX_RETRIES + 1):
+
+            try:
+                response = self.client.send(request)
+
+            except (
+                httpx.TimeoutException,
+                httpx.NetworkError,
+            ):
+                if attempt == self.MAX_RETRIES:
+                    raise
+
+                delay = min(
+                    self.BASE_RETRY_DELAY * (2 ** attempt),
+                    self.MAX_RETRY_DELAY,
+                )
+
+                time.sleep(delay)
+                continue
+
+            status = response.status_code
+
+            should_retry = (
+                status in self.RETRYABLE_STATUS_CODES
+            )
+
+            if status == 403:
+                should_retry = (
+                    response.headers.get("Retry-After") is not None
+                    or response.headers.get("X-RateLimit-Remaining") == "0"
+                    or "secondary rate limit" in response.text.lower()
+                )
+
+            if not should_retry:
+                response.raise_for_status()
+                return response
+
+            if attempt == self.MAX_RETRIES:
+                response.raise_for_status()
+
+            retry_after = response.headers.get("Retry-After")
+
+            if retry_after is not None:
+                try:
+                    delay = float(retry_after)
+                except ValueError:
+                    delay = self.BASE_RETRY_DELAY * (2 ** attempt)
+
+            elif response.headers.get("X-RateLimit-Remaining") == "0":
+                reset_at = response.headers.get("X-RateLimit-Reset")
+
+                try:
+                    delay = max(0, float(reset_at) - time.time())
+                except (TypeError, ValueError):
+                    delay = self.BASE_RETRY_DELAY * (2 ** attempt)
+
+            else:
+                delay = self.BASE_RETRY_DELAY * (2 ** attempt)
+
+            delay = min(max(delay, 0), self.MAX_RETRY_DELAY)
+
+            time.sleep(delay)
+
+        raise RuntimeError("Request failed after maximum retries.")
+
     def get_repository(self, owner: str, repo: str) -> dict:
-        """Fetch repository metadata."""
-        response = self.client.get(f"/repos/{owner}/{repo}")
-        response.raise_for_status()
+        """Fetch repository metadata with retry handling."""
+
+        request = self.client.build_request(
+            "GET",
+            f"/repos/{owner}/{repo}",
+        )
+
+        response = self._send_with_retry(request)
+
         return response.json()
 
     def get_paginated(self, endpoint: str) -> list[dict]:
@@ -35,14 +122,16 @@ class GitHubClient:
         Fetch all pages from a GitHub API endpoint.
 
         Follows GitHub's Link header and prevents pagination loops.
+        Uses retry handling for every page.
         """
+
         results = []
         url = endpoint
         params = {"per_page": 100}
         visited_urls = set()
 
         while url:
-            # Build the request and resolve its complete URL.
+
             request = self.client.build_request(
                 "GET",
                 url,
@@ -51,7 +140,6 @@ class GitHubClient:
 
             request_url = str(request.url)
 
-            # Prevent repeated requests and infinite pagination loops.
             if request_url in visited_urls:
                 raise RuntimeError(
                     f"Pagination loop detected at: {request_url}"
@@ -59,8 +147,7 @@ class GitHubClient:
 
             visited_urls.add(request_url)
 
-            response = self.client.send(request)
-            response.raise_for_status()
+            response = self._send_with_retry(request)
 
             data = response.json()
 
@@ -71,10 +158,7 @@ class GitHubClient:
 
             results.extend(data)
 
-            # Follow GitHub's next-page URL.
             url = response.links.get("next", {}).get("url")
-
-            # Next-page URLs already contain their query parameters.
             params = None
 
         return results
@@ -97,6 +181,7 @@ class GitHubClient:
         state: str = "all",
     ) -> list[dict]:
         """Fetch issues, excluding pull requests."""
+
         issues = self.get_paginated(
             f"/repos/{owner}/{repo}/issues?state={state}"
         )
