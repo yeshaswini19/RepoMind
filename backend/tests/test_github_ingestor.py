@@ -17,29 +17,43 @@ def mock_client():
         yield client
 
 
-@patch(
-    "backend.app.ingestion.github_ingestor.save_github_repository",
-    return_value=12345,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pull_requests",
-    return_value=1,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_issues",
-    return_value=1,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pr_commits",
-    return_value=2,
-)
-def test_successful_ingestion(
-    mock_save_commits,
-    mock_save_issues,
-    mock_save_prs,
-    mock_save_repository,
-    mock_client,
-):
+@pytest.fixture
+def mock_savers(monkeypatch):
+    """Mock every GitHub storage function."""
+
+    from backend.app.ingestion import github_ingestor
+
+    savers = {
+        "repository": MagicMock(return_value=12345),
+        "pull_requests": MagicMock(return_value=1),
+        "issues": MagicMock(return_value=1),
+        "pr_commits": MagicMock(return_value=2),
+        "review_comments": MagicMock(return_value=1),
+        "pr_comments": MagicMock(return_value=1),
+        "issue_comments": MagicMock(return_value=1),
+    }
+
+    functions = {
+        "save_github_repository": savers["repository"],
+        "save_pull_requests": savers["pull_requests"],
+        "save_issues": savers["issues"],
+        "save_pr_commits": savers["pr_commits"],
+        "save_pr_review_comments": savers["review_comments"],
+        "save_pr_comments": savers["pr_comments"],
+        "save_issue_comments": savers["issue_comments"],
+    }
+
+    for name, mock_function in functions.items():
+        monkeypatch.setattr(
+            github_ingestor,
+            name,
+            mock_function,
+        )
+
+    return savers
+
+
+def test_successful_ingestion(mock_client, mock_savers):
     mock_client.get_repository.return_value = {
         "id": 12345,
     }
@@ -52,10 +66,31 @@ def test_successful_ingestion(
         {"number": 50},
     ]
 
-    mock_client.get_paginated.return_value = [
-        {"sha": "abc123"},
-        {"sha": "def456"},
-    ]
+    def get_endpoint_data(endpoint):
+        if endpoint.endswith("/pulls/42/commits"):
+            return [
+                {"sha": "abc123"},
+                {"sha": "def456"},
+            ]
+
+        if endpoint.endswith("/pulls/42/comments"):
+            return [
+                {"id": 1001},
+            ]
+
+        if endpoint.endswith("/issues/42/comments"):
+            return [
+                {"id": 1002},
+            ]
+
+        if endpoint.endswith("/issues/50/comments"):
+            return [
+                {"id": 1003},
+            ]
+
+        return []
+
+    mock_client.get_paginated.side_effect = get_endpoint_data
 
     result = ingest_github_repository("fastapi", "fastapi")
 
@@ -63,11 +98,21 @@ def test_successful_ingestion(
     assert result["pull_requests_saved"] == 1
     assert result["issues_saved"] == 1
     assert result["pr_commits_saved"] == 2
+
+    assert result["pr_review_comments_saved"] == 1
+    assert result["pr_comments_saved"] == 1
+    assert result["issue_comments_saved"] == 1
+
     assert result["errors"] == []
     assert result["failed_prs"] == []
+    assert result["failed_issues"] == []
+
+    assert mock_savers["review_comments"].called
+    assert mock_savers["pr_comments"].called
+    assert mock_savers["issue_comments"].called
 
 
-def test_repository_failure_stops_ingestion(mock_client):
+def test_repository_failure_stops_ingestion(mock_client, mock_savers):
     mock_client.get_repository.side_effect = Exception(
         "GitHub API unavailable"
     )
@@ -76,32 +121,29 @@ def test_repository_failure_stops_ingestion(mock_client):
 
     assert result["repository_saved"] is False
     assert result["errors"][0]["stage"] == "repository"
+
     mock_client.list_pull_requests.assert_not_called()
+    mock_client.list_issues.assert_not_called()
+    mock_client.get_paginated.assert_not_called()
 
 
-@patch(
-    "backend.app.ingestion.github_ingestor.save_github_repository",
-    return_value=12345,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pull_requests",
-    return_value=0,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_issues",
-    return_value=1,
-)
 def test_pull_request_failure_does_not_stop_issues(
-    mock_save_issues,
-    mock_save_prs,
-    mock_save_repository,
     mock_client,
+    mock_savers,
 ):
     mock_client.get_repository.return_value = {"id": 12345}
+
     mock_client.list_pull_requests.side_effect = Exception(
         "PR API failed"
     )
-    mock_client.list_issues.return_value = [{"number": 50}]
+
+    mock_client.list_issues.return_value = [
+        {"number": 50},
+    ]
+
+    mock_client.get_paginated.return_value = [
+        {"id": 1003},
+    ]
 
     result = ingest_github_repository("fastapi", "fastapi")
 
@@ -109,111 +151,96 @@ def test_pull_request_failure_does_not_stop_issues(
     assert result["errors"][0]["stage"] == "pull_requests"
     assert result["issues_saved"] == 1
 
+    mock_savers["issue_comments"].assert_called_once()
 
-@patch(
-    "backend.app.ingestion.github_ingestor.save_github_repository",
-    return_value=12345,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pull_requests",
-    return_value=1,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_issues",
-    return_value=0,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pr_commits",
-    return_value=1,
-)
-def test_issue_failure_does_not_stop_pr_commits(
-    mock_save_commits,
-    mock_save_issues,
-    mock_save_prs,
-    mock_save_repository,
+
+def test_issue_failure_does_not_stop_pr_ingestion(
     mock_client,
+    mock_savers,
 ):
     mock_client.get_repository.return_value = {"id": 12345}
-    mock_client.list_pull_requests.return_value = [{"number": 42}]
+
+    mock_client.list_pull_requests.return_value = [
+        {"number": 42},
+    ]
+
     mock_client.list_issues.side_effect = Exception(
         "Issue API failed"
     )
-    mock_client.get_paginated.return_value = [{"sha": "abc123"}]
+
+    def get_endpoint_data(endpoint):
+        if endpoint.endswith("/pulls/42/commits"):
+            return [{"sha": "abc123"}]
+
+        return []
+
+    mock_client.get_paginated.side_effect = get_endpoint_data
 
     result = ingest_github_repository("fastapi", "fastapi")
 
     assert result["errors"][0]["stage"] == "issues"
-    assert result["pr_commits_saved"] == 1
+    assert result["pr_commits_saved"] == 2
+
+    mock_savers["pr_commits"].assert_called_once()
 
 
-@patch(
-    "backend.app.ingestion.github_ingestor.save_github_repository",
-    return_value=12345,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pull_requests",
-    return_value=2,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_issues",
-    return_value=0,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pr_commits",
-    return_value=1,
-)
 def test_individual_pr_failure_does_not_stop_other_prs(
-    mock_save_commits,
-    mock_save_issues,
-    mock_save_prs,
-    mock_save_repository,
     mock_client,
+    mock_savers,
 ):
     mock_client.get_repository.return_value = {"id": 12345}
+
     mock_client.list_pull_requests.return_value = [
         {"number": 42},
         {"number": 43},
     ]
+
     mock_client.list_issues.return_value = []
 
-    mock_client.get_paginated.side_effect = [
-        Exception("First PR failed"),
-        [{"sha": "def456"}],
-    ]
+    def get_endpoint_data(endpoint):
+        if endpoint.endswith("/pulls/42/commits"):
+            raise Exception("First PR failed")
+
+        if endpoint.endswith("/pulls/43/commits"):
+            return [{"sha": "def456"}]
+
+        return []
+
+    mock_client.get_paginated.side_effect = get_endpoint_data
 
     result = ingest_github_repository("fastapi", "fastapi")
 
     assert len(result["failed_prs"]) == 1
     assert result["failed_prs"][0]["pr_number"] == 42
-    assert result["pr_commits_saved"] == 1
+    assert result["failed_prs"][0]["stage"] == "commits"
+
+    assert result["pr_commits_saved"] == 2
+
+    # The second PR must still be processed.
+    assert any(
+        "/pulls/43/commits" in call.args[0]
+        for call in mock_client.get_paginated.call_args_list
+    )
 
 
-@patch(
-    "backend.app.ingestion.github_ingestor.save_github_repository",
-    return_value=12345,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_pull_requests",
-    return_value=0,
-)
-@patch(
-    "backend.app.ingestion.github_ingestor.save_issues",
-    return_value=0,
-)
-def test_empty_repository_data(
-    mock_save_issues,
-    mock_save_prs,
-    mock_save_repository,
-    mock_client,
-):
+def test_empty_repository_data(mock_client, mock_savers):
     mock_client.get_repository.return_value = {"id": 12345}
+
     mock_client.list_pull_requests.return_value = []
     mock_client.list_issues.return_value = []
 
     result = ingest_github_repository("fastapi", "fastapi")
 
     assert result["repository_saved"] is True
-    assert result["pull_requests_saved"] == 0
-    assert result["issues_saved"] == 0
+    assert result["pull_requests_saved"] == 1
+    assert result["issues_saved"] == 1
+
     assert result["pr_commits_saved"] == 0
+    assert result["pr_review_comments_saved"] == 0
+    assert result["pr_comments_saved"] == 0
+    assert result["issue_comments_saved"] == 0
+
+    assert result["failed_prs"] == []
+    assert result["failed_issues"] == []
+
     mock_client.get_paginated.assert_not_called()
