@@ -1,5 +1,6 @@
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +88,25 @@ def _build_search_context(
     return "\n".join(context_parts)
 
 
+def _build_fts_query(query: str) -> str:
+    """
+    Convert natural-language input into a safe FTS5 query.
+
+    Each extracted term is quoted independently and joined using OR.
+    This prevents punctuation from being interpreted as FTS5 syntax.
+    """
+
+    tokens = re.findall(r"\w+", query, flags=re.UNICODE)
+
+    if not tokens:
+        return ""
+
+    return " OR ".join(
+        f'"{token.replace(chr(34), chr(34) * 2)}"'
+        for token in tokens
+    )
+
+
 def rebuild_keyword_index(
     repository_path: str | Path,
     limit_per_source: int | None = 500,
@@ -158,6 +178,7 @@ def search_keyword_index(
     """
     Search indexed repository evidence using SQLite FTS5.
 
+    Natural-language terms are safely converted into an OR expression.
     Results are ordered by BM25 relevance.
     """
 
@@ -170,6 +191,11 @@ def search_keyword_index(
         or limit <= 0
     ):
         raise ValueError("Limit must be a positive integer.")
+
+    fts_query = _build_fts_query(query.strip())
+
+    if not fts_query:
+        return []
 
     repository_id = _get_repository_id(repository_path)
 
@@ -192,7 +218,7 @@ def search_keyword_index(
             ORDER BY relevance_score ASC
             LIMIT ?
             """,
-            (query.strip(), repository_id, limit),
+            (fts_query, repository_id, limit),
         ).fetchall()
 
     return [dict(row) for row in rows]
